@@ -747,7 +747,7 @@ impl<S, N, C, M, G> PreexistingWireless<S, N, C, M, G> {
 
 /// `T` tells which network's tasks it implements: `wireless::Thread`, `wireless::Wifi`
 /// or `AnyNetwork`.
-pub(crate) struct MatterStackWirelessTask<'a, const B: usize, T, S, E, C, H, K, U, Q>
+pub(crate) struct MatterStackWirelessTask<'a, const B: usize, T, S, E, C, H, K, U, R, Q>
 where
     S: StackNetwork,
     E: Embedding,
@@ -764,6 +764,8 @@ where
     pub(crate) handler: H,
     pub(crate) kv: K,
     pub(crate) user_task: U,
+    /// The handler of the `ReportData` of this node's own subscriptions (`Options::reports`).
+    pub(crate) reports: R,
     pub(crate) _network: PhantomData<fn() -> T>,
     pub(crate) _net_ctl: PhantomData<fn() -> Q>,
 }

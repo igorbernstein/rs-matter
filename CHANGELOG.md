@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* New: `Options::reports`, a `ReportDataHandler` for the `ReportData` of the subscriptions a node run by `rs-matter-stack` makes as a client (e.g. a thermostat subscribed to a bound room sensor); without one, `ReportData` is disowned as before (the accessory role)
+  * Breaking: `RunOptions` has a `Reports` type, which `into_parts` returns; `MatterStackInteractionModel` has a report handler parameter, `()` by default
 * Fix: PASE and CASE acknowledge the peer's message before their crypto, so that the peer does not retransmit it while a slow MCU computes the reply (#688)
   * New: `Exchange::flush`
 * Fix: with more than 64 instances of a service on the network, the Avahi mDNS backend stalled its D-Bus connection, and every later resolve and browse failed until a restart (#687)

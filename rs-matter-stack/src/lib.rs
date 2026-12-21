@@ -49,7 +49,7 @@ use rs_matter_dm::networks::wireless::NetCtlState;
 use rs_matter_dm::networks::NetChangeNotif;
 use rs_matter_dm_core::persist::{KvBlobStore, KvBlobStoreAccess, NETWORKS_KEY};
 use rs_matter_dm_core::{AttrChangeNotifier, AttrId, ClusterId, DataModel, EndptId};
-use rs_matter_im::{InteractionModel, InteractionModelState};
+use rs_matter_im::{InteractionModel, InteractionModelState, ReportDataHandler};
 use rs_matter_node::{DevCommData, Matter, MATTER_PORT};
 use rs_matter_pairing::qr::QrTextType;
 use rs_matter_pairing::DiscoveryCapabilities;
@@ -262,17 +262,12 @@ const MAX_BUSY_RESPONDERS: usize = 2;
 type StackBuffers = MatterBuffers<MAX_IM_BUFFERS, MAX_LARGE_IM_BUFFERS>;
 
 /// The `InteractionModel` specialization run by `MatterStack`.
-pub type MatterStackInteractionModel<'a, C, H, K> = InteractionModel<
-    'a,
-    C,
-    StackBuffers,
-    H,
-    K,
-    // The accessory role: inbound `ReportData` is disowned.
-    (),
-    MAX_SUBSCRIPTIONS,
-    EVENTS_RINGBUF_SIZE,
->;
+///
+/// `R` handles the `ReportData` of the subscriptions this node makes as a client
+/// (`Options::reports`); `()`, the default, is the accessory role: inbound
+/// `ReportData` is disowned.
+pub type MatterStackInteractionModel<'a, C, H, K, R = ()> =
+    InteractionModel<'a, C, StackBuffers, H, K, R, MAX_SUBSCRIPTIONS, EVENTS_RINGBUF_SIZE>;
 
 /// The `InteractionModelState` specialization owned by `MatterStack`: the
 /// subscriptions table and the events queue.
@@ -496,7 +491,7 @@ where
 
         // Reset the events counter so we don't carry a stale watermark across a
         // factory reset (Matter Core spec R1.5.1, §7.14.1.1).
-        self.im(crypto, handler, &kv).factory_reset().await
+        self.im(crypto, handler, &kv, ()).factory_reset().await
     }
 
     /// Run the startup sequence of the stack: re-hydrate the persisted state and
@@ -925,30 +920,39 @@ where
     }
 
     #[inline(always)]
-    fn im<C, H, K>(&self, crypto: C, handler: H, kv: K) -> MatterStackInteractionModel<'_, C, H, K>
+    fn im<C, H, K, R>(
+        &self,
+        crypto: C,
+        handler: H,
+        kv: K,
+        reports: R,
+    ) -> MatterStackInteractionModel<'_, C, H, K, R>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
-        MatterStackInteractionModel::new(
+        MatterStackInteractionModel::new_with_reports(
             self.matter(),
             crypto,
             &self.buffers,
             handler,
             kv,
+            reports,
             &self.state,
         )
     }
 
-    async fn run_im<C, H, K>(
+    async fn run_im<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         // TODO
         // Reset the Matter transport buffers and all sessions first
@@ -962,14 +966,15 @@ where
         select(&mut responder, &mut im_job).coalesce().await
     }
 
-    async fn run_im_with_bump<C, H, K>(
+    async fn run_im_with_bump<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         // TODO
         // Reset the Matter transport buffers and all sessions first
@@ -990,14 +995,15 @@ where
     ///
     /// `BasicInformation::StartUp` is emitted by `InteractionModel::run` itself,
     /// once per process lifetime.
-    async fn startup_im<C, H, K>(
+    async fn startup_im<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         if self.im_hydrated.lock(|hydrated| hydrated.replace(true)) {
             return Ok(());
@@ -1006,14 +1012,15 @@ where
         im.startup().await
     }
 
-    async fn run_responder<C, H, K>(
+    async fn run_responder<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         let responder = DefaultResponder::new(im);
 
@@ -1024,14 +1031,15 @@ where
         Ok(())
     }
 
-    async fn run_responder_with_bump<C, H, K>(
+    async fn run_responder_with_bump<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         let responder = DefaultResponder::new(im);
 
@@ -1154,9 +1162,18 @@ pub trait RunOptions: MaybeSend {
     type CommPolicy: CommPolicy;
     /// The user task.
     type UserTask: UserTask;
+    /// The handler of the `ReportData` of the subscriptions this node makes as a client.
+    type Reports: ReportDataHandler;
 
     /// Split into the individual settings.
-    fn into_parts(self) -> (Self::GenDiag, Self::CommPolicy, Self::UserTask);
+    fn into_parts(
+        self,
+    ) -> (
+        Self::GenDiag,
+        Self::CommPolicy,
+        Self::UserTask,
+        Self::Reports,
+    );
 }
 
 impl<T> RunOptions for T
@@ -1166,24 +1183,34 @@ where
     type GenDiag = &'static ();
     type CommPolicy = bool;
     type UserTask = T;
+    type Reports = ();
 
-    fn into_parts(self) -> (Self::GenDiag, Self::CommPolicy, Self::UserTask) {
-        (&(), false, self)
+    fn into_parts(
+        self,
+    ) -> (
+        Self::GenDiag,
+        Self::CommPolicy,
+        Self::UserTask,
+        Self::Reports,
+    ) {
+        (&(), false, self, ())
     }
 }
 
 /// A builder of `RunOptions`.
 ///
 /// What is not set stays at its default: the test event triggers are disabled,
-/// the commissioning policy is the one of `bool`, and there is no user task.
+/// the commissioning policy is the one of `bool`, there is no user task, and
+/// `ReportData` is disowned (the accessory role).
 ///
 /// ```ignore
 /// stack.run(driver, crypto, handler, kv, Options::new().gen_diag(&my_gen_diag));
 /// ```
-pub struct Options<G, U, P = bool> {
+pub struct Options<G, U, P = bool, R = ()> {
     gen_diag: G,
     comm_policy: P,
     user_task: U,
+    reports: R,
 }
 
 impl Default for Options<&'static (), ()> {
@@ -1199,13 +1226,14 @@ impl Options<&'static (), ()> {
             gen_diag: &(),
             comm_policy: false,
             user_task: (),
+            reports: (),
         }
     }
 }
 
-impl<G, U, P> Options<G, U, P> {
+impl<G, U, P, R> Options<G, U, P, R> {
     /// Set the General Diagnostics implementation.
-    pub fn gen_diag<T>(self, gen_diag: T) -> Options<T, U, P>
+    pub fn gen_diag<T>(self, gen_diag: T) -> Options<T, U, P, R>
     where
         T: GenDiag,
     {
@@ -1213,13 +1241,14 @@ impl<G, U, P> Options<G, U, P> {
             gen_diag,
             comm_policy: self.comm_policy,
             user_task: self.user_task,
+            reports: self.reports,
         }
     }
 
     /// Set the commissioning policy.
     ///
     /// Its `concurrent_connection_supported` is not used: the run method decides it.
-    pub fn comm_policy<T>(self, comm_policy: T) -> Options<G, U, T>
+    pub fn comm_policy<T>(self, comm_policy: T) -> Options<G, U, T, R>
     where
         T: CommPolicy,
     {
@@ -1227,11 +1256,12 @@ impl<G, U, P> Options<G, U, P> {
             gen_diag: self.gen_diag,
             comm_policy,
             user_task: self.user_task,
+            reports: self.reports,
         }
     }
 
     /// Set the user task.
-    pub fn user_task<T>(self, user_task: T) -> Options<G, T, P>
+    pub fn user_task<T>(self, user_task: T) -> Options<G, T, P, R>
     where
         T: UserTask,
     {
@@ -1239,22 +1269,53 @@ impl<G, U, P> Options<G, U, P> {
             gen_diag: self.gen_diag,
             comm_policy: self.comm_policy,
             user_task,
+            reports: self.reports,
+        }
+    }
+
+    /// Set the handler of the `ReportData` of the subscriptions this node makes as a
+    /// client (with the IM client, over an exchange it initiates): what a node that is
+    /// also a controller of other nodes needs to hear their reports. Without one,
+    /// inbound `ReportData` is disowned (the accessory role).
+    pub fn reports<T>(self, reports: T) -> Options<G, U, P, T>
+    where
+        T: ReportDataHandler,
+    {
+        Options {
+            gen_diag: self.gen_diag,
+            comm_policy: self.comm_policy,
+            user_task: self.user_task,
+            reports,
         }
     }
 }
 
-impl<G, U, P> RunOptions for Options<G, U, P>
+impl<G, U, P, R> RunOptions for Options<G, U, P, R>
 where
     G: GenDiag,
     U: UserTask,
     P: CommPolicy,
+    R: ReportDataHandler,
 {
     type GenDiag = G;
     type CommPolicy = P;
     type UserTask = U;
+    type Reports = R;
 
-    fn into_parts(self) -> (Self::GenDiag, Self::CommPolicy, Self::UserTask) {
-        (self.gen_diag, self.comm_policy, self.user_task)
+    fn into_parts(
+        self,
+    ) -> (
+        Self::GenDiag,
+        Self::CommPolicy,
+        Self::UserTask,
+        Self::Reports,
+    ) {
+        (
+            self.gen_diag,
+            self.comm_policy,
+            self.user_task,
+            self.reports,
+        )
     }
 }
 
